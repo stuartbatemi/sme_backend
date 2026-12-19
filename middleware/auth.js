@@ -3,6 +3,7 @@
 // React sends: Authorization: Bearer <access_token>
 
 const { verifyAccessToken } = require('../utils/jwt');
+const { effectiveTier } = require('../utils/access');
 
 function requireAuth(req, res, next) {
     const authHeader = req.headers['authorization'];
@@ -13,7 +14,9 @@ function requireAuth(req, res, next) {
     const token = authHeader.split(' ')[1];
     try {
         const payload = verifyAccessToken(token);
-        req.user = payload;   // { userId, tier }
+        // Tier is normalised here so tokens issued before free mode was
+        // switched on (still carrying 'regular') behave correctly too.
+        req.user = { ...payload, tier: effectiveTier(payload.tier) };   // { userId, tier }
         next();
     } catch (err) {
         if (err.name === 'TokenExpiredError') {

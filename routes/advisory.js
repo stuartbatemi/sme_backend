@@ -14,35 +14,45 @@ const db      = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const cache   = require('../utils/cache');
 const { logActivity } = require('../utils/auditLog');
+const { effectiveTier, isRegularModelEnabled, withScheme } = require('../utils/access');
 require('dotenv').config();
 
 const router = express.Router();
 
-// ── Two model servers: Regular (original) and Premium (Lonet 2.5) ──────
-// Regular users always hit FASTAPI_URL. Premium users (valid JWT with
-// tier === 'premium') get routed to FASTAPI_URL_PREMIUM instead — the
-// stronger, faster Lonet 2.5 model trained on the bigger merged dataset.
-// If FASTAPI_URL_PREMIUM isn't set yet (e.g. not deployed), premium
-// users safely fall back to the regular model rather than breaking.
-const FASTAPI          = process.env.FASTAPI_URL          || 'http://127.0.0.1:8000';
-const FASTAPI_PREMIUM  = process.env.FASTAPI_URL_PREMIUM  || FASTAPI;
+// ── Model routing ───────────────────────────────────────────────────
+// Fursa is FREE and runs on ONE model: the former "Premium" model
+// (Lonet 2.5, service `sme_model_premium`). Every user, including
+// guests, is routed to it.
+//
+// The original Regular model (`sme_model`) is ON HOLD until a stronger
+// model is trained. Its routing is kept below, switched off by default;
+// set REGULAR_MODEL_ENABLED=true (and FASTAPI_URL) to bring it back.
+const FASTAPI = withScheme(process.env.FASTAPI_URL) || 'http://127.0.0.1:8000';
+const FASTAPI_PREMIUM = withScheme(process.env.FASTAPI_URL_PREMIUM)
+    || (isRegularModelEnabled() ? FASTAPI : 'http://127.0.0.1:8000');
+
+if (!process.env.FASTAPI_URL_PREMIUM) {
+    console.warn('[advisory] FASTAPI_URL_PREMIUM is not set — the single live model has no URL configured.');
+}
 
 function resolveModelBaseUrl(userTier) {
+    if (!isRegularModelEnabled()) return FASTAPI_PREMIUM;      // regular model on hold
     return userTier === 'premium' ? FASTAPI_PREMIUM : FASTAPI;
 }
 
 // Reads the Authorization header (if present) and returns { userId, userTier }.
-// Never throws — an invalid/missing token just means "treat as regular user".
+// Never throws — an invalid/missing token just means "treat as a guest"
+// (which, in free mode, still gets the full model).
 function identifyUser(req) {
     let userId = null;
-    let userTier = 'regular';
+    let userTier = effectiveTier('regular');
     const authHeader = req.headers['authorization'];
     if (authHeader && authHeader.startsWith('Bearer ')) {
         try {
             const { verifyAccessToken } = require('../utils/jwt');
             const payload_jwt = verifyAccessToken(authHeader.split(' ')[1]);
             userId = payload_jwt.userId;
-            userTier = payload_jwt.tier;
+            userTier = effectiveTier(payload_jwt.tier);
         } catch (_) {
             // Token invalid/expired — treat as regular user, don't block
         }
@@ -52,9 +62,9 @@ function identifyUser(req) {
 
 
 // ── POST /api/advisory/predict ────────────────────────────────────
-// Works for BOTH Regular (no token) and Premium (with token) users.
-// Regular: result returned, nothing saved.
-// Premium: result returned AND saved to DB.
+// Free mode: guests and logged-in users all hit the same model.
+// Guest (no token): result returned, nothing saved.
+// Logged-in user: result returned AND saved to their history.
 router.post('/predict', async (req, res) => {
     const { path_type, business_idea, funding_type, prior_experience, ...payload } = req.body;
     // path_type: 'A' or 'B'
@@ -111,7 +121,7 @@ router.post('/predict', async (req, res) => {
     let result;
     try {
         const response = await axios.post(`${modelBaseUrl}${endpoint}`, payload, {
-            timeout: 30000,   // 30 second timeout
+            timeout: 75000,   // 75s — a sleeping Render free model takes ~60s to wake
             headers: { 'Content-Type': 'application/json' }
         });
         result = response.data;
@@ -197,7 +207,7 @@ router.post('/predict', async (req, res) => {
                 const altResponse = await axios.post(
                     `${modelBaseUrl}/predict/path-b`,
                     altPayload,
-                    { timeout: 30000, headers: { 'Content-Type': 'application/json' } }
+                    { timeout: 75000, headers: { 'Content-Type': 'application/json' } }
                 );
                 result.alternatives = altResponse.data?.recommendations || [];
             } catch (altErr) {
@@ -366,7 +376,7 @@ router.get('/districts', async (req, res) => {
     }
 
     try {
-        const response = await axios.get(`${modelBaseUrl}/districts`, { timeout: 10000 });
+        const response = await axios.get(`${modelBaseUrl}/districts`, { timeout: 75000 });
         cache.set(cacheKey, response.data, 10 * 60 * 1000); // 10 min — this list basically never changes
         res.set('Cache-Control', 'public, max-age=300');
         return res.status(200).json(response.data);
@@ -396,7 +406,7 @@ router.get('/sectors', async (req, res) => {
     }
 
     try {
-        const response = await axios.get(`${modelBaseUrl}/sectors`, { timeout: 10000 });
+        const response = await axios.get(`${modelBaseUrl}/sectors`, { timeout: 75000 });
         cache.set(cacheKey, response.data, 10 * 60 * 1000); // 10 min — basically static
         res.set('Cache-Control', 'public, max-age=300');
         return res.status(200).json(response.data);
@@ -423,7 +433,7 @@ router.get('/skills', async (req, res) => {
     }
 
     try {
-        const response = await axios.get(`${modelBaseUrl}/skills`, { timeout: 10000 });
+        const response = await axios.get(`${modelBaseUrl}/skills`, { timeout: 75000 });
         cache.set(cacheKey, response.data, 10 * 60 * 1000);
         res.set('Cache-Control', 'public, max-age=300');
         return res.status(200).json(response.data);
@@ -450,7 +460,7 @@ router.get('/hobbies', async (req, res) => {
     }
 
     try {
-        const response = await axios.get(`${modelBaseUrl}/hobbies`, { timeout: 10000 });
+        const response = await axios.get(`${modelBaseUrl}/hobbies`, { timeout: 75000 });
         cache.set(cacheKey, response.data, 10 * 60 * 1000);
         res.set('Cache-Control', 'public, max-age=300');
         return res.status(200).json(response.data);
@@ -484,7 +494,7 @@ router.get('/activities', async (req, res) => {
 
     try {
         const response = await axios.get(`${modelBaseUrl}/activities`, {
-            timeout: 10000,
+            timeout: 75000,
             params: sector ? { sector } : {},
         });
         cache.set(cacheKey, response.data, 10 * 60 * 1000);
@@ -513,7 +523,7 @@ router.get('/experience-search', async (req, res) => {
 
     try {
         const response = await axios.get(`${modelBaseUrl}/activities`, {
-            timeout: 10000,
+            timeout: 75000,
             params: query ? { search: query } : {},
         });
         return res.status(200).json(response.data);

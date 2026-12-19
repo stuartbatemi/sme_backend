@@ -13,6 +13,7 @@ const { body, validationResult } = require('express-validator');
 const { sendMail, otpEmail, linkEmail } = require('../utils/mailer');
 const { sendSms, otpSms, normalizeTzPhone } = require('../utils/sms');
 const { logActivity } = require('../utils/auditLog');
+const { effectiveTier } = require('../utils/access');
 
 const router = express.Router();
 
@@ -149,7 +150,7 @@ router.post('/register', [
 
         return res.status(201).json({
             message: 'Account created successfully.',
-            user: { id: userId, full_name, email, tier: 'regular' },
+            user: { id: userId, full_name, email, tier: effectiveTier('regular') },
             access_token: accessToken,
             refresh_token: refreshToken,
         });
@@ -230,7 +231,7 @@ router.post('/login', [
 
         return res.status(200).json({
             message: 'Login successful.',
-            user: { id: user.id, full_name: user.full_name, email: user.email, tier: user.tier },
+            user: { id: user.id, full_name: user.full_name, email: user.email, tier: effectiveTier(user.tier) },
             access_token: accessToken,
             refresh_token: refreshToken,
         });

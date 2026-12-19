@@ -61,6 +61,9 @@ app.use(cors({
     'http://127.0.0.1:5173',
     'https://sme-frontend-01.vercel.app',
     /^https:\/\/sme-frontend-[a-z0-9-]+\.vercel\.app$/,  // your project's preview URLs only
+    // Extra allowed origins from the environment, comma-separated
+    // (e.g. a custom domain): CORS_ORIGINS=https://fursa.example.com
+    ...(process.env.CORS_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean),
   ],
   credentials: false,
 }));
@@ -154,6 +157,19 @@ app.use((err, req, res, next) => {
     res.status(500).json({ error: 'Something went wrong on our end. Please try again.' });
 });
 
+// ── Warm the model service ────────────────────────────────────────
+// On free hosting the model sleeps after 15 idle minutes and needs ~60s to
+// wake. When this backend boots, fire one fire-and-forget request so the
+// model is waking up while the first visitor is still on the login page.
+function warmModel() {
+    const raw = process.env.FASTAPI_URL_PREMIUM;
+    if (!raw) return;
+    const url = (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).replace(/\/+$/, '') + '/health';
+    require('axios').get(url, { timeout: 90000 })
+        .then(() => console.log('🔥 Model service is awake'))
+        .catch(e => console.warn('Model warm-up ping failed (non-fatal):', e.message));
+}
+
 // ── Start server ──────────────────────────────────────────────────
 app.listen(PORT, () => {
     console.log(`✅ Node server running on http://localhost:${PORT}`);
@@ -161,6 +177,7 @@ app.listen(PORT, () => {
     console.log(`   Advisory: http://localhost:${PORT}/api/advisory`);
     console.log(`   User:     http://localhost:${PORT}/api/user`);
     console.log(`   Health:   http://localhost:${PORT}/health`);
+    warmModel();
 });
 
 module.exports = app;

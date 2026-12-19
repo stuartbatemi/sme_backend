@@ -11,7 +11,7 @@ name: Database Backup
 #
 # WHAT YOU NEED TO SET UP ONCE (see the message in chat for full steps):
 #   Repo → Settings → Secrets and variables → Actions → New repository secret
-#     DB_HOST      (Railway's PUBLIC MySQL host — Actions runs outside Railway's network)
+#     DB_HOST      (TiDB Cloud host — Actions runs outside your network, so the public endpoint)
 #     DB_PORT
 #     DB_USER
 #     DB_PASSWORD
@@ -62,6 +62,7 @@ jobs:
             --routines \
             --triggers \
             --column-statistics=0 \
+            --ssl-mode=VERIFY_IDENTITY \
             "$DB_NAME" | gzip > "/tmp/$FILENAME"
 
           echo "BACKUP_FILENAME=$FILENAME" >> "$GITHUB_ENV"

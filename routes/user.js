@@ -7,6 +7,7 @@ const { requireAuth } = require('../middleware/auth');
 const { generateAccessToken } = require('../utils/jwt');
 const { body, validationResult } = require('express-validator');
 const { logActivity } = require('../utils/auditLog');
+const { isFreeAccess, effectiveTier } = require('../utils/access');
 
 const router = express.Router();
 
@@ -27,7 +28,7 @@ router.get('/me', requireAuth, async (req, res) => {
             return res.status(404).json({ error: 'User not found.' });
         }
 
-        return res.status(200).json(rows[0]);
+        return res.status(200).json({ ...rows[0], tier: effectiveTier(rows[0].tier) });
 
     } catch (err) {
         return res.status(500).json({ error: 'Failed to fetch profile.' });
@@ -67,6 +68,7 @@ router.patch('/me', requireAuth, async (req, res) => {
 
 // ── POST /api/user/upgrade ────────────────────────────────────────
 // Upgrades a Regular user to Premium.
+// ON HOLD while FREE_ACCESS_MODE is on (the default): returns early, no payment.
 //
 // SECURITY NOTE — read this before wiring real money:
 // This endpoint used to trust whatever the client sent as "proof of
@@ -89,6 +91,17 @@ router.post('/upgrade', requireAuth, [
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
         return res.status(400).json({ errors: errors.array() });
+    }
+
+    // Free mode: nothing to buy. Return success without touching the
+    // payments table or the users.tier column, so older clients that
+    // still call this endpoint just continue working.
+    if (isFreeAccess()) {
+        return res.status(200).json({
+            message: 'Fursa is free — you already have full access.',
+            access_token: generateAccessToken(req.user.userId, 'premium'),
+            tier: 'premium',
+        });
     }
 
     if (process.env.ALLOW_DEMO_PAYMENTS !== 'true') {
