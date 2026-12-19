@@ -49,10 +49,10 @@ services:
         sync: false
       # --- Extra allowed browser origins (comma-separated), e.g. a custom domain ---
       - key: CORS_ORIGINS
-        sync: false
+        value: https://sme-frontend-omega.vercel.app
       # --- Frontend origin (for reset links) ---
       - key: FRONTEND_URL
-        value: https://sme-frontend-01.vercel.app
+        value: https://sme-frontend-omega.vercel.app
       # --- Email / SMS / AI / bot check ---
       - key: SMTP_HOST
         value: smtp.sendgrid.net
