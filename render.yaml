@@ -49,10 +49,10 @@ services:
         sync: false
       # --- Extra allowed browser origins (comma-separated), e.g. a custom domain ---
       - key: CORS_ORIGINS
-        value: https://sme-frontend-omega.vercel.app
+        sync: false
       # --- Frontend origin (for reset links) ---
       - key: FRONTEND_URL
-        value: https://sme-frontend-omega.vercel.app
+        value: https://sme-frontend-01.vercel.app
       # --- Email / SMS / AI / bot check ---
       - key: SMTP_HOST
         value: smtp.sendgrid.net
@@ -74,5 +74,9 @@ services:
         value: INFO
       - key: GROQ_API_KEY
         sync: false
+      # Groq retired groq/compound on 21 Sep 2026. Change this value here (no code change)
+      # if Groq ever retires this model too.
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
       - key: TURNSTILE_SECRET_KEY
         sync: false

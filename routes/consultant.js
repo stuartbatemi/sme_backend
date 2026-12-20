@@ -12,6 +12,17 @@
 // Uses Groq's free API (OpenAI-compatible) — sign up at console.groq.com,
 // get a free API key, set GROQ_API_KEY in .env. No cost at reasonable
 // volumes for a capstone project's usage level.
+//
+// MODEL: groq/compound and groq/compound-mini were DECOMMISSIONED by Groq on
+// 21 Sep 2026 (requests now return errors). This route now uses
+// openai/gpt-oss-120b, Groq's recommended replacement, which has built-in
+// "browser_search" for live web search. The model id is read from the
+// GROQ_MODEL environment variable so the next Groq retirement is a settings
+// change on Render, not a code change.
+//   - browser_search cannot be combined with Groq's strict JSON mode, so the
+//     reply is requested as JSON in the prompt and parsed defensively.
+//   - If search is unavailable, the route retries WITHOUT search and says so;
+//     it never lets the model invent named competitors from memory.
 
 const express = require('express');
 const axios = require('axios');
@@ -20,23 +31,12 @@ require('dotenv').config();
 const router = express.Router();
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-// groq/compound is Groq's agentic "compound system" — it wraps a strong
-// underlying model (GPT-OSS-120B / Llama 4 Scout / Llama 3.3 70B) with
-// real built-in tools, including live web search (via Tavily), and can
-// make multiple tool calls in a single request. Using this instead of a
-// plain chat model is what lets this endpoint name *actual* nearby
-// businesses instead of the model guessing from training data alone.
-// Docs: https://console.groq.com/docs/compound
-const GROQ_MODEL = 'groq/compound';
-// Lighter/faster variant of the same agentic system — used as a fallback
-// if the full compound model's request (prompt + tool-call context from
-// web search) exceeds Groq's request-size cap. See the 413 handling below.
-const GROQ_MODEL_FALLBACK = 'groq/compound-mini';
+const GROQ_URL = process.env.GROQ_URL || 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
 function buildPrompt({ activity, sector, district, ward, capital_tzs, monthly_profit,
                         success_chance, existing_similar_businesses_in_area, roi_percent,
-                        breakeven_months, language }) {
+                        breakeven_months, language }, searchEnabled = true) {
   const languageInstruction = language === 'sw'
     ? 'Respond entirely in Swahili (Kiswahili) — every string value in the JSON must be in Swahili, not English.'
     : 'Respond entirely in English.';
@@ -58,12 +58,16 @@ The prediction above was generated from historical business-registry and census 
 like seasonality, competitor behavior, supplier reliability, regulatory changes, weather/
 rainy-season effects on foot traffic, or currency/import cost shifts.
 
-Before answering, use your web search tool to look for REAL, currently-listed businesses
+${searchEnabled
+  ? `Before answering, use your web search tool to look for REAL, currently-listed businesses
 doing "${activity}" (or the closest matching category) in or near ${ward ? ward + ', ' : ''}${district},
 Dar es Salaam — e.g. via Google Maps/Places listings, TripAdvisor, local directories, or
 news articles that name specific operators in that area. You are looking for concrete
 examples of the competition this person would actually encounter, not a generic industry
-description.
+description.`
+  : `Live web search is NOT available for this request. Do not name any specific competing
+business, address or rating — you cannot verify them. Describe the competitive landscape in
+general terms only.`}
 
 ${languageInstruction}
 
@@ -75,7 +79,9 @@ Respond in JSON only, matching this exact structure, no markdown fences, no prea
   "first_30_days": ["4-6 short, concrete, ordered first steps to actually launch this specific business in this specific location"],
   "supplier_guidance": "2-3 sentences of GENERAL guidance on what type of suppliers/wholesalers this business typically needs and where in Dar es Salaam that category of supplier is commonly found (e.g. Kariakoo for general retail goods) — do not name specific company names, since you cannot verify current, real, operating suppliers",
   "risk_factors_outside_the_model": ["3-4 short bullet points naming specific real-world risks NOT captured by location/capital/saturation data alone"],
-  "real_world_competition": ["3-5 items. Each item should name a REAL business you found via web search that this person would realistically compete with in or near this area, with a short note on what makes it relevant (e.g. 'XYZ Electronics, Kariakoo — established phone-accessories retailer with strong foot traffic'). If your search genuinely turns up nothing specific and verifiable for this exact activity/area, do NOT invent a business name — instead return a SINGLE item honestly stating that no specific verifiable listings were found for this area and describing the general competitive landscape from whatever your search did surface (e.g. broader district-level trends, directory category counts, or news coverage). Never fabricate a business name, address, or rating."]
+  "real_world_competition": [${searchEnabled
+    ? `"3-5 items. Each item should name a REAL business you found via web search that this person would realistically compete with in or near this area, with a short note on what makes it relevant (e.g. 'XYZ Electronics, Kariakoo — established phone-accessories retailer with strong foot traffic'). If your search genuinely turns up nothing specific and verifiable for this exact activity/area, do NOT invent a business name — instead return a SINGLE item honestly stating that no specific verifiable listings were found for this area and describing the general competitive landscape from whatever your search did surface. Never fabricate a business name, address or rating."`
+    : `"Exactly ONE item: state honestly that live web search was unavailable, so no specific competitors are named, then describe the general competitive landscape for this activity in this area in 1-2 sentences. Never name a specific business."`}]
 }`;
 }
 
@@ -104,29 +110,36 @@ router.post('/analyze', async (req, res) => {
     });
   }
 
-  // Compound systems are agentic (they run a web-search tool loop before
-  // answering), which needs more headroom than a plain chat call — both
-  // in tokens (search results get folded into context) and in wall-clock
-  // time (search + synthesis, not just generation).
-  const requestBody = {
-    model: GROQ_MODEL,
-    messages: [
-      {
-        role: 'system',
-        content: 'You are a precise, honest business advisor with live web search. ' +
-          'Use web search to find real, currently-listed competing businesses before ' +
-          'answering. Respond with valid JSON only, no markdown fences, no preamble, ' +
-          'no commentary about the search itself — just the JSON object.',
-      },
-      { role: 'user', content: buildPrompt(req.body) },
-    ],
-    temperature: 0.4,
-    max_tokens: 1800,
-  };
+  // Builds the request. With search ON the model may run a browser_search tool
+  // loop before answering, which needs more headroom than a plain call.
+  function buildRequest(searchEnabled) {
+    const body = {
+      model: GROQ_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content: (searchEnabled
+            ? 'You are a precise, honest business advisor with live web search. ' +
+              'Use web search to find real, currently-listed competing businesses before answering. '
+            : 'You are a precise, honest business advisor. ') +
+            'Respond with valid JSON only, no markdown fences, no preamble, ' +
+            'no commentary about the search itself — just the JSON object.',
+        },
+        { role: 'user', content: buildPrompt(req.body, searchEnabled) },
+      ],
+      temperature: 0.4,
+      max_completion_tokens: 4000,   // reasoning tokens count toward this
+      reasoning_effort: 'low',       // keeps search + answer fast on a free tier
+    };
+    if (searchEnabled) {
+      body.tools = [{ type: 'browser_search' }];
+      body.tool_choice = 'auto';
+    }
+    return body;
+  }
 
-  // Extracts a JSON object from the model's reply even if it ignored the
-  // "no preamble" instruction and wrapped the JSON in prose or fences —
-  // compound systems narrate tool use more often than plain chat models.
+  // Pulls a JSON object out of the reply even if the model wrapped it in prose
+  // or code fences, which search-enabled models do more often.
   function extractJson(raw) {
     if (!raw) throw new Error('empty response');
     try {
@@ -145,69 +158,44 @@ router.post('/analyze', async (req, res) => {
     }
   }
 
-  async function callGroq(withJsonMode, model = GROQ_MODEL) {
-    const body = { ...requestBody, model };
-    // Visibility for the exact "Request Entity Too Large" failure we've
-    // seen in prod — logs the real outgoing byte size so we can tell,
-    // next time it happens, whether our own prompt genuinely grew huge
-    // or whether this is Groq-side (web-search tool results folded into
-    // context pushing an unrelated-looking small request over the cap).
-    const finalBody = withJsonMode ? { ...body, response_format: { type: 'json_object' } } : body;
-    const byteSize = Buffer.byteLength(JSON.stringify(finalBody), 'utf8');
-    console.log(`Groq request (model=${model}, jsonMode=${withJsonMode}): ${byteSize} bytes`);
-    return axios.post(
-      GROQ_URL,
-      finalBody,
-      {
-        headers: {
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 35000,
-      }
-    );
+  // Search results can leave citation markers like 【3†L5-L9】 inside the text.
+  function stripCitations(v) {
+    if (typeof v === 'string') return v.replace(/【[^】]*】/g, '').replace(/\s{2,}/g, ' ').trim();
+    if (Array.isArray(v)) return v.map(stripCitations);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, stripCitations(x)]));
+    return v;
+  }
+
+  async function callGroq(searchEnabled) {
+    const body = buildRequest(searchEnabled);
+    const byteSize = Buffer.byteLength(JSON.stringify(body), 'utf8');
+    console.log(`Groq request (model=${GROQ_MODEL}, search=${searchEnabled}): ${byteSize} bytes`);
+    return axios.post(GROQ_URL, body, {
+      headers: { 'Authorization': `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+      // Worst case (search fails, then plain retry) stays under the website's 90 s limit.
+      timeout: searchEnabled ? 45000 : 30000,
+    });
   }
 
   try {
-    // groq/compound is an agentic "system", not a plain chat model —
-    // some Groq compound versions reject response_format alongside
-    // built-in tool use. Try the stricter JSON mode first, and fall
-    // back to prompt-only JSON (parsed defensively via extractJson)
-    // if the API rejects that combination.
-    //
-    // 413 (request_too_large) gets its own fallback: retry once against
-    // groq/compound-mini, a lighter variant of the same agentic system.
-    // This is the actual error we saw in prod (see Railway logs,
-    // 2026-08-09) — our own prompt is short, so the size almost
-    // certainly comes from compound's built-in web-search tool folding
-    // a large fetched page into context before answering. compound-mini
-    // is more likely to stay under the cap for the same query.
     let response;
+    let searchUsed = true;
     try {
       response = await callGroq(true);
-    } catch (jsonModeErr) {
-      if (jsonModeErr.response?.status === 413) {
-        console.warn('Groq 413 on groq/compound — retrying with groq/compound-mini');
-        try {
-          response = await callGroq(true, GROQ_MODEL_FALLBACK);
-        } catch (miniErr) {
-          if (miniErr.response?.status === 400) {
-            response = await callGroq(false, GROQ_MODEL_FALLBACK);
-          } else {
-            throw miniErr;
-          }
-        }
-      } else if (jsonModeErr.response?.status === 400) {
-        response = await callGroq(false);
-      } else {
-        throw jsonModeErr;
-      }
+    } catch (searchErr) {
+      const status = searchErr.response?.status;
+      // Any failure of the search-enabled call (tool rejected, too large, timeout,
+      // overloaded) gets one honest retry without search. A retired model id
+      // (404 / model_decommissioned) will fail again below and be logged clearly.
+      console.warn(`Groq search call failed (${status || searchErr.code || searchErr.message}) — retrying without web search`);
+      searchUsed = false;
+      response = await callGroq(false);
     }
 
     const raw = response.data?.choices?.[0]?.message?.content;
     let parsed;
     try {
-      parsed = extractJson(raw);
+      parsed = stripCitations(extractJson(raw));
     } catch (parseErr) {
       console.error('Consultant JSON parse failed:', raw);
       return res.status(502).json({
@@ -219,17 +207,21 @@ router.post('/analyze', async (req, res) => {
 
     return res.status(200).json({
       ...parsed,
-      generated_by: isSw
-        ? 'Mshauri wa AI (pamoja na utafutaji wa mtandaoni kwa ushindani halisi — bado hakiki kabla ya kutegemea)'
-        : 'AI consultant, with live web search for real competitors — cross-check specifics before relying on them',
+      generated_by: searchUsed
+        ? (isSw
+            ? 'Mshauri wa AI (pamoja na utafutaji wa mtandaoni kwa ushindani halisi — bado hakiki kabla ya kutegemea)'
+            : 'AI consultant, with live web search for real competitors — cross-check specifics before relying on them')
+        : (isSw
+            ? 'Mshauri wa AI (utafutaji wa mtandaoni haukupatikana mara hii, kwa hiyo hakuna majina ya washindani yaliyotajwa)'
+            : 'AI consultant (live web search was unavailable this time, so no specific competitors are named)'),
     });
 
   } catch (err) {
     if (err.response) {
       console.error(
         'Groq API error:', err.response.status, err.response.data,
-        err.response.status === 413
-          ? '(413 persisted even after the compound-mini fallback — genuinely too large, not just a compound-vs-mini difference)'
+        err.response.status === 404 || err.response.data?.error?.code === 'model_decommissioned'
+          ? `(model "${GROQ_MODEL}" is not available — set GROQ_MODEL in Render to a current Groq model id)`
           : ''
       );
       return res.status(502).json({
