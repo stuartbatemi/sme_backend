@@ -12,7 +12,7 @@
 //
 //   node setup_db.js --reset
 //
-// DELETES Fursa's own 9 tables (and the data in them) and rebuilds them. Use it
+// DELETES Fursa's own tables (and the data in them) and rebuilds them. Use it
 // only on a new/empty database, or to recover from a half-finished setup.
 // It never touches any other table in the database.
 
@@ -23,7 +23,7 @@ const mysql = require('mysql2/promise');
 
 const EXPECTED = [
     'advisory_sessions', 'audit_log', 'login_events', 'microfinance_institutions',
-    'password_resets', 'payments', 'recommendation_events', 'refresh_tokens', 'users',
+    'password_resets', 'payments', 'recommendation_events', 'refresh_tokens', 'street_insights', 'users',
 ];
 
 (async () => {
@@ -48,7 +48,7 @@ const EXPECTED = [
 
     console.log(`Connected to ${process.env.DB_HOST}:${process.env.DB_PORT || 3306}${useSsl ? ' (TLS)' : ''}, database "${process.env.DB_NAME}".`);
     if (process.argv.includes('--reset')) {
-        console.log('--reset: dropping Fursa tables (ONLY these 9 names)…');
+        console.log(`--reset: dropping Fursa tables (ONLY these ${EXPECTED.length} names)…`);
         await conn.query('SET FOREIGN_KEY_CHECKS = 0');
         for (const t of EXPECTED) await conn.query(`DROP TABLE IF EXISTS \`${t}\``);
         await conn.query('SET FOREIGN_KEY_CHECKS = 1');
@@ -74,5 +74,5 @@ const EXPECTED = [
     const missing = EXPECTED.filter(t => !have.includes(t));
     await conn.end();
     if (missing.length) { console.error(`\nMISSING TABLES: ${missing.join(', ')}`); process.exit(2); }
-    console.log('\nAll 9 expected tables present. Database is ready.');
+    console.log('\n' + `All ${EXPECTED.length} expected tables present. Database is ready.`);
 })().catch(err => { console.error('Setup failed:', err.message); process.exit(1); });

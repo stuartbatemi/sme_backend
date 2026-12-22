@@ -26,6 +26,7 @@
 
 const express = require('express');
 const axios = require('axios');
+const rateLimit = require('express-rate-limit');
 require('dotenv').config();
 
 const router = express.Router();
@@ -33,6 +34,81 @@ const router = express.Router();
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_URL = process.env.GROQ_URL || 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const GROQ_BASE = GROQ_URL.replace(/\/chat\/completions\/?$/, '');
+const FALLBACK_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+
+// The model actually in use. Starts as GROQ_MODEL and is switched automatically
+// if Groq reports that model as missing/retired (see pickWorkingModel). Kept in
+// memory only: a restart begins again from GROQ_MODEL.
+let activeModel = GROQ_MODEL;
+
+const MODEL_PROBLEM_CODES = [
+  'model_not_found', 'model_decommissioned', 'model_terms_required',
+  'model_permission_blocked_org', 'model_permission_blocked_project',
+];
+
+function isModelProblem(err) {
+  const status = err.response?.status;
+  const code = err.response?.data?.error?.code;
+  return status === 404 || MODEL_PROBLEM_CODES.includes(code);
+}
+
+async function listModels() {
+  const r = await axios.get(`${GROQ_BASE}/models`, {
+    headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+    timeout: 10000,
+  });
+  return (r.data?.data || []).map((m) => m.id).filter(Boolean);
+}
+
+// Asks Groq which models THIS key can use and returns the best chat model that
+// is not `avoid`. Speech, guard and retired "compound" systems are skipped.
+async function pickWorkingModel(avoid) {
+  const ids = await listModels();
+  const chat = ids.filter((id) => !/whisper|tts|orpheus|guard|safeguard|embed|compound/i.test(id));
+  const candidates = [GROQ_MODEL, ...FALLBACK_MODELS, ...chat].filter(
+    (m, i, a) => m && a.indexOf(m) === i && m !== avoid && chat.includes(m)
+  );
+  return candidates[0] || null;
+}
+
+// Diagnostics: open /api/consultant/status in a browser to see, without
+// exposing any secret, what Groq says about this key and model.
+const statusLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
+router.get('/status', statusLimiter, async (req, res) => {
+  const out = {
+    key_present: Boolean(GROQ_API_KEY),
+    configured_model: GROQ_MODEL,
+    active_model: activeModel,
+    models_available: null,
+    test: null,
+  };
+  if (!GROQ_API_KEY) {
+    return res.status(200).json({ ...out, test: { ok: false, message: 'GROQ_API_KEY is not set on the server.' } });
+  }
+  try { out.models_available = await listModels(); }
+  catch (e) { out.models_available = { error: e.response?.status || e.code || e.message }; }
+  try {
+    await axios.post(GROQ_URL, {
+      model: activeModel,
+      messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
+      max_completion_tokens: 64,
+      reasoning_effort: 'low',
+    }, {
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+      timeout: 20000,
+    });
+    out.test = { ok: true };
+  } catch (e) {
+    out.test = {
+      ok: false,
+      status: e.response?.status || null,
+      code: e.response?.data?.error?.code || e.code || null,
+      message: String(e.response?.data?.error?.message || e.message).slice(0, 300),
+    };
+  }
+  return res.status(200).json(out);
+});
 
 function buildPrompt({ activity, sector, district, ward, capital_tzs, monthly_profit,
                         success_chance, existing_similar_businesses_in_area, roi_percent,
@@ -114,7 +190,7 @@ router.post('/analyze', async (req, res) => {
   // loop before answering, which needs more headroom than a plain call.
   function buildRequest(searchEnabled) {
     const body = {
-      model: GROQ_MODEL,
+      model: activeModel,
       messages: [
         {
           role: 'system',
@@ -169,7 +245,7 @@ router.post('/analyze', async (req, res) => {
   async function callGroq(searchEnabled) {
     const body = buildRequest(searchEnabled);
     const byteSize = Buffer.byteLength(JSON.stringify(body), 'utf8');
-    console.log(`Groq request (model=${GROQ_MODEL}, search=${searchEnabled}): ${byteSize} bytes`);
+    console.log(`Groq request (model=${activeModel}, search=${searchEnabled}): ${byteSize} bytes`);
     return axios.post(GROQ_URL, body, {
       headers: { 'Authorization': `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
       // Worst case (search fails, then plain retry) stays under the website's 90 s limit.
@@ -177,11 +253,27 @@ router.post('/analyze', async (req, res) => {
     });
   }
 
+  // One call, but if Groq says the model itself is the problem, ask which models
+  // this key can use, switch to a working one and repeat the call once.
+  async function callHealing(searchEnabled) {
+    try {
+      return await callGroq(searchEnabled);
+    } catch (e) {
+      if (!isModelProblem(e)) throw e;
+      let next = null;
+      try { next = await pickWorkingModel(activeModel); } catch { /* listing failed: fall through */ }
+      if (!next) throw e;
+      console.warn(`Groq model "${activeModel}" unavailable (${e.response?.status}) — switching to "${next}"`);
+      activeModel = next;
+      return callGroq(searchEnabled);
+    }
+  }
+
   try {
     let response;
     let searchUsed = true;
     try {
-      response = await callGroq(true);
+      response = await callHealing(true);
     } catch (searchErr) {
       const status = searchErr.response?.status;
       // Any failure of the search-enabled call (tool rejected, too large, timeout,
@@ -189,7 +281,7 @@ router.post('/analyze', async (req, res) => {
       // (404 / model_decommissioned) will fail again below and be logged clearly.
       console.warn(`Groq search call failed (${status || searchErr.code || searchErr.message}) — retrying without web search`);
       searchUsed = false;
-      response = await callGroq(false);
+      response = await callHealing(false);
     }
 
     const raw = response.data?.choices?.[0]?.message?.content;
@@ -207,6 +299,7 @@ router.post('/analyze', async (req, res) => {
 
     return res.status(200).json({
       ...parsed,
+      search_used: searchUsed,
       generated_by: searchUsed
         ? (isSw
             ? 'Mshauri wa AI (pamoja na utafutaji wa mtandaoni kwa ushindani halisi — bado hakiki kabla ya kutegemea)'
@@ -221,7 +314,7 @@ router.post('/analyze', async (req, res) => {
       console.error(
         'Groq API error:', err.response.status, err.response.data,
         err.response.status === 404 || err.response.data?.error?.code === 'model_decommissioned'
-          ? `(model "${GROQ_MODEL}" is not available — set GROQ_MODEL in Render to a current Groq model id)`
+          ? `(model "${activeModel}" is not available and no working model was found — open /api/consultant/status to see which models this key can use)`
           : ''
       );
       return res.status(502).json({

@@ -13,7 +13,8 @@ const jwt         = require('jsonwebtoken');
 const authRoutes     = require('./routes/auth');
 const advisoryRoutes = require('./routes/advisory');
 const userRoutes     = require('./routes/user');
-const consultantRoutes  = require('./routes/consultant');    // ADD THIS
+const consultantRoutes  = require('./routes/consultant');
+const insightsRoutes   = require('./routes/insights');    // ADD THIS
 const microfinanceRoutes = require('./routes/microfinance'); // ADD THIS
 // Initialize DB connection pool (runs on import)
 require('./db');
@@ -140,6 +141,7 @@ app.use('/api/auth',     authRoutes);
 app.use('/api/advisory', advisoryRoutes);
 app.use('/api/user',     userRoutes);
 app.use('/api/consultant',  consultantRoutes);    // ADD THIS
+app.use('/api/insights',    insightsRoutes);
 app.use('/api/microfinance', microfinanceRoutes); // ADD THIS
 // Health check — quick test that Node is running
 app.get('/health', (req, res) => {

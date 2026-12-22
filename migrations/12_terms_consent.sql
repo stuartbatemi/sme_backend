@@ -20,5 +20,7 @@
 --                         disfavours.
 
 ALTER TABLE users
-    ADD COLUMN terms_accepted_at DATETIME     DEFAULT NULL AFTER tier,
+    ADD COLUMN terms_accepted_at DATETIME     DEFAULT NULL AFTER tier;
+
+ALTER TABLE users
     ADD COLUMN marketing_opt_in  BOOLEAN      NOT NULL DEFAULT FALSE AFTER terms_accepted_at;
